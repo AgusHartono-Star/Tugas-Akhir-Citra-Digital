@@ -3,6 +3,7 @@ import numpy as np
 import streamlit as st
 
 import ikan_ukur as ik
+from hias import latar_css
 
 st.set_page_config(page_title="UkurIkan", page_icon="🐟", layout="centered")
 
@@ -19,19 +20,21 @@ st.markdown("""
 .hasil {background:#F4FBFF; color:#062A4A; border-radius:24px; padding:18px; text-align:center; margin:12px 0;}
 .hasil b {font-family:'Baloo 2',sans-serif; font-size:4rem; line-height:1.1; display:block;}
 </style>
-<div class="hero"><h1>UkurIkan</h1>
+<div class="hero"><h1>🐟 UkurIkan</h1>
 <p>Ukur panjang ikan hasil tangkapan dari foto, dalam sentimeter.</p></div>
 <div class="ruler"></div>
 """, unsafe_allow_html=True)
 
-mode = st.radio("Cara menentukan skala",
+st.markdown(latar_css(), unsafe_allow_html=True)
+
+mode = st.radio("📏 Cara menentukan skala",
                 ["Otomatis dari penggaris", "Skala tetap (tanpa penggaris)"])
 skala = None
 if mode.startswith("Skala"):
     skala = st.number_input("Piksel per cm", min_value=1.0, value=61.0, step=0.5,
                             help="Hanya akurat jika jarak kamera sama seperti saat kalibrasi.")
 
-berkas = st.file_uploader("Unggah foto ikan di alas biru", type=["jpg", "jpeg", "png"])
+berkas = st.file_uploader("📷 Unggah foto ikan di alas biru", type=["jpg", "jpeg", "png"])
 
 if berkas is None:
     st.info("Letakkan satu ikan di alas biru, jangan sampai menyentuh tepi foto, lalu unggah fotonya.")
