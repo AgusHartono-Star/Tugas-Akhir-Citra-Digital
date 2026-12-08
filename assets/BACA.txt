@@ -1,0 +1,3 @@
+Taruh gambar berlisensi di folder ini:
+simbol.png  = gambar ikan di Beranda
+latar.jpg   = latar belakang
