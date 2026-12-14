@@ -35,16 +35,21 @@ def samakan_ukuran(im):
 
 
 # ---------- 1. Warna & area nampan ----------
-def mask_latar_biru(im):
-    """True di piksel alas biru."""
-    H, S, V = cv2.split(cv2.cvtColor(im, cv2.COLOR_BGR2HSV))
-    return (H > 90) & (H < 135) & (S > 150) & (V > 135)
+def praproses(im):
+    """Praproses: pengurangan noise dengan median filter 5x5 (dipakai untuk segmentasi warna)."""
+    return cv2.medianBlur(im, 5)
 
 
-def bukan_biru_bersih(im, buang_genangan=True):
+def mask_latar_biru(im, s_min=150, v_min=135):
+    """True di piksel alas biru (ambang HSV: hue 90-135, saturasi > s_min, value > v_min)."""
+    H, S, V = cv2.split(cv2.cvtColor(praproses(im), cv2.COLOR_BGR2HSV))
+    return (H > 90) & (H < 135) & (S > s_min) & (V > v_min)
+
+
+def bukan_biru_bersih(im, buang_genangan=True, s_min=150, v_min=135, biru_override=None):
     """Mask 'bukan biru' yang sudah dibersihkan: di luar nampan dibuang, (opsional) genangan putih dibuang."""
     h, w = im.shape[:2]
-    biru = mask_latar_biru(im)
+    biru = mask_latar_biru(im, s_min, v_min) if biru_override is None else biru_override
     nb = ~biru
 
     # (a) batasi ke kotak nampan = kotak semua area biru yang besar (kain gelap di tepi terbuang)
@@ -153,8 +158,10 @@ def skala_dari_tanda(im, p_awal, p_akhir, prior=(40, 90), setengah=130):
         hasil.append((F[k] / (np.median(F[idx]) + 1e-6), 1 / fr[k]))
     hasil.sort(reverse=True)
     skala = float(np.median([x[1] for x in hasil[:15]])) * 10
+    periode = np.array([x[1] for x in hasil[:15]])
     kekuatan = float(np.mean([x[0] for x in hasil[:15]]))
-    return skala, kekuatan
+    cv_skala = float(periode.std() / periode.mean())
+    return skala, kekuatan, cv_skala
 
 
 def kalibrasi_otomatis(im, nb=None):
@@ -177,11 +184,11 @@ def kalibrasi_otomatis(im, nb=None):
     ukuran = ndi.sum(v, lab, range(1, k + 1))
     r = np.nonzero(lab == (np.argmax(ukuran) + 1))[0]
     q0, q1 = pa + u * s[r[0]], pa + u * s[r[-1]]
-    ppc, kekuatan = skala_dari_tanda(im, q0, q1)
+    ppc, kekuatan, cv_skala = skala_dari_tanda(im, q0, q1)
     # foto tanpa penggaris: pola tanda lemah (<12), dengan penggaris biasanya >17
     if kekuatan < 12 or not (20 <= (s[r[-1]] - s[r[0]]) / ppc <= 40):
         return None
-    return dict(p0=q0, p1=q1, u=u, ppc=ppc, kekuatan=kekuatan,
+    return dict(p0=q0, p1=q1, u=u, ppc=ppc, kekuatan=kekuatan, cv_skala=cv_skala,
                 panjang_penggaris_cm=(s[r[-1]] - s[r[0]]) / ppc)
 
 
@@ -221,7 +228,7 @@ def segmentasi_ikan(im, nb, p0=None, u=None, ppc=None, luas_min=60000):
         if terbaik is None or len(ys) > terbaik[1]:
             terbaik = (i, len(ys))
     if terbaik is not None:
-        return ndi.binary_fill_holes(lab == terbaik[0]).astype(np.uint8)
+        return ndi.binary_fill_holes(lab == terbaik[0]).astype(np.uint8), 'langsung'
 
     # (2) ikan menempel ikan lain / tepi: potong sambungan tipis dengan opening, ambil inti terdekat penggaris
     for r in (31, 45, 61):
@@ -249,8 +256,8 @@ def segmentasi_ikan(im, nb, p0=None, u=None, ppc=None, luas_min=60000):
         mask = (lab3 == lab3[ys[len(ys) // 2], xs[len(ys) // 2]]).astype(np.uint8)
         ys, xs = np.nonzero(mask)
         if ys.min() > 2 and xs.min() > 2 and ys.max() < h - 3 and xs.max() < w - 3:
-            return ndi.binary_fill_holes(mask).astype(np.uint8)
-    return None
+            return ndi.binary_fill_holes(mask).astype(np.uint8), 'dipisah'
+    return None, None
 
 
 # ---------- 4. Skeleton & panjang ----------
@@ -297,8 +304,11 @@ def ukur_dari_mask(mask, ppc):
     proj = (pts - mu) @ sumbu
     sk = skeletonize(mask > 0)
     pj_skel, jalur = _jalur_terpanjang(sk)
+    kontur, _ = cv2.findContours(mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    luas = float(mask.sum())
+    hull = cv2.contourArea(cv2.convexHull(max(kontur, key=cv2.contourArea)))
     return dict(
-        mask=mask, ppc=ppc,
+        mask=mask, ppc=ppc, luas_cm2=luas / ppc ** 2, solidity=luas / max(hull, 1.0),
         panjang_cm=(proj.max() - proj.min()) / ppc,
         lebar_cm=np.ptp((pts - mu) @ vek[:, 0]) / ppc,
         panjang_skeleton_cm=pj_skel / ppc,
@@ -306,34 +316,108 @@ def ukur_dari_mask(mask, ppc):
         jalur_skeleton=jalur)
 
 
-def ukur_ikan(im, ppc=None):
-    """Ukur ikan pada foto (sudah disamakan ukurannya).
+def mask_alternatif_otsu(im, nb_ref=None):
+    """Segmentasi pembanding: ambang Otsu pada kanal saturasi (bukan ambang HSV tetap)."""
+    S = cv2.split(cv2.cvtColor(praproses(im), cv2.COLOR_BGR2HSV))[1]
+    t, _ = cv2.threshold(S, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    H = cv2.split(cv2.cvtColor(praproses(im), cv2.COLOR_BGR2HSV))[0]
+    biru = (H > 90) & (H < 135) & (S > t)
+    return bukan_biru_bersih(im, buang_genangan=True, biru_override=biru), float(t)
 
-    ppc=None  -> skala dihitung otomatis dari penggaris di foto.
-    ppc=angka -> pakai skala tetap (foto tanpa penggaris). Kalau ada penggaris di foto,
-                 penggaris tetap dideteksi supaya tidak mengganggu mask.
-    Return (hasil, info_penggaris); hasil=None kalau ikan tidak ketemu.
+
+def iou_dice(a, b):
+    """Kemiripan dua mask biner: IoU (Jaccard) dan Dice."""
+    a, b = a > 0, b > 0
+    inter = (a & b).sum()
+    union = (a | b).sum()
+    return inter / max(union, 1), 2 * inter / max(a.sum() + b.sum(), 1)
+
+
+def _ukur_mask_dengan_ambang(im, info, s_min, v_min):
+    nb = bukan_biru_bersih(im, True, s_min, v_min)
+    if info is not None:
+        m, _ = segmentasi_ikan(im, nb, info["p0"], info["u"], info["ppc"])
+    else:
+        m, _ = segmentasi_ikan(im, nb)
+    return m
+
+
+def ukur_ikan(im, ppc=None, sensitivitas=False):
+    """Ukur panjang ikan pada foto (sudah disamakan ukurannya).
+
+    ppc=None  -> skala otomatis dari penggaris di foto.
+    ppc=angka -> skala tetap (foto tanpa penggaris).
+    sensitivitas=True -> ulangi segmentasi dengan 2 ambang warna lain untuk menaksir
+                         ketidakpastian akibat pilihan ambang.
+    Return (hasil, info_penggaris). hasil=None kalau ikan tidak ketemu.
+    hasil berisi juga: ketidakpastian_cm, kualitas ('baik'/'cukup'/'rendah'), alasan.
     """
-    nb_kalib = bukan_biru_bersih(im, buang_genangan=False)   # untuk cari penggaris
-    nb = bukan_biru_bersih(im, buang_genangan=True)          # untuk segmentasi ikan
+    nb_kalib = bukan_biru_bersih(im, buang_genangan=False)    # untuk cari penggaris
+    nb = bukan_biru_bersih(im, buang_genangan=True)           # untuk segmentasi ikan
     info = None
     try:
         info = kalibrasi_otomatis(im, nb_kalib)
     except Exception:
         info = None
-    if info is not None and ppc is None:
-        ppc_pakai = info["ppc"]
-    else:
-        ppc_pakai = ppc
+    ppc_pakai = info["ppc"] if (info is not None and ppc is None) else ppc
     if ppc_pakai is None:
         return None, info
     if info is not None:
-        mask = segmentasi_ikan(im, nb, info["p0"], info["u"], info["ppc"])
+        mask, metode = segmentasi_ikan(im, nb, info["p0"], info["u"], info["ppc"])
     else:
-        mask = segmentasi_ikan(im, nb)
+        mask, metode = segmentasi_ikan(im, nb)
     if mask is None:
         return None, info
-    return ukur_dari_mask(mask, ppc_pakai), info
+
+    h = ukur_dari_mask(mask, ppc_pakai)
+    h["metode_segmentasi"] = metode
+
+    # --- ketidakpastian (komponen yang bisa dihitung) ---
+    u_skala = h["panjang_cm"] * (info["cv_skala"] if (info is not None and ppc is None) else 0.0)
+    u_tepi = 2.0 / ppc_pakai                       # +-1 piksel di tiap ujung
+    u_seg = 0.0
+    panjang_alt = []
+    if sensitivitas:
+        for sm, vm in ((120, 110), (180, 160)):    # ambang lebih longgar & lebih ketat
+            m2 = _ukur_mask_dengan_ambang(im, info, sm, vm)
+            if m2 is not None:
+                panjang_alt.append(ukur_dari_mask(m2, ppc_pakai)["panjang_cm"])
+        if panjang_alt:
+            semua = panjang_alt + [h["panjang_cm"]]
+            u_seg = (max(semua) - min(semua)) / 2
+    h["panjang_alt_cm"] = panjang_alt
+    h["ketidakpastian_cm"] = float(np.sqrt(u_skala ** 2 + u_tepi ** 2 + u_seg ** 2))
+
+    # --- skor kualitas berbasis aturan ---
+    alasan = []
+    if metode == "dipisah":
+        alasan.append("ikan menempel ikan lain (dipisah otomatis)")
+    if info is None:
+        alasan.append("tanpa penggaris (skala tetap)")
+    else:
+        if info["kekuatan"] < 17:
+            alasan.append("pola tanda milimeter lemah")
+        if info["cv_skala"] > 0.03:
+            alasan.append("skala tidak stabil")
+        if not (28 <= info["panjang_penggaris_cm"] <= 34):
+            alasan.append("panjang penggaris terbaca tidak wajar")
+    if h["solidity"] < 0.75:
+        alasan.append("bentuk mask tidak kompak")
+    if h["ketidakpastian_cm"] > 0.7:
+        alasan.append("ketidakpastian besar")
+    h["alasan_kualitas"] = "; ".join(alasan)
+    h["kualitas"] = "baik" if not alasan else ("cukup" if len(alasan) == 1 and metode != "dipisah" else "rendah")
+    return h, info
+
+
+def metrik_regresi(y_benar, y_prediksi):
+    """Metrik standar untuk membandingkan pengukuran dengan ground truth."""
+    y, p = np.asarray(y_benar, float), np.asarray(y_prediksi, float)
+    e = p - y
+    ss_res, ss_tot = (e ** 2).sum(), ((y - y.mean()) ** 2).sum()
+    return dict(n=len(y), bias_cm=e.mean(), MAE_cm=np.abs(e).mean(), RMSE_cm=np.sqrt((e ** 2).mean()),
+                MAPE_persen=np.mean(np.abs(e) / y) * 100, R2=1 - ss_res / ss_tot if ss_tot > 0 else np.nan,
+                sd_selisih_cm=e.std(ddof=1) if len(e) > 1 else np.nan)
 
 
 def gambar_hasil(im, hasil, info=None):
